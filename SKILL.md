@@ -1,6 +1,6 @@
 ---
 name: kanban-workflow
-description: Use with multi-step work.
+description: Use with multi-step work or when asked to consume a kanban/executable queue.
 ---
 
 # Kanban Workflow
@@ -52,17 +52,59 @@ fun runTaskLifecycle(task: Task) {
     runExecutableTask(task)
 }
 
-/** Entry point for both top-level execution and subagents picking up a prepared subtask. */
 fun runExecutableTask(task: Task) {
     `Wait until all`(task.dependencies).`reach`(Phase.Done)
-
-    task.moveTo(Phase.Active)
-    // Wrap the command or a single lifetime holder; do not spawn repeated sleep locks per step.
     task.withFlock {
-        // Child [task.subtasks] (including resource & subagent tasks) runExecutableTask and hold their own flocks.
-        // Advance /*PC*/ as each step finishes.
-        `Execute task.script and wait for child task.subtasks unless asked not to`(task)
+        if (claimExecutableTask(task)) runActiveTask(task)
     }
+}
+
+private fun Task.isReady() = phase == Phase.Executable && dependencies.all { it.phase == Phase.Done }
+
+/** Hold one stable per-card flock, independent of phase path, from claim through execution. */
+private fun claimExecutableTask(task: Task): Boolean {
+    if (!`Reload card and dependencies; verify uniqueness and authorization`(task) || !task.isReady()) return false
+    task.moveTo(Phase.Active)
+    `Record owner`(task)
+    return true
+}
+
+/** Resume Active only under the same lock, by its owner or after explicit handoff. */
+private fun runActiveTask(task: Task) {
+    // Advance /*PC*/; on block or interruption keep Active and release resources. Children hold their own flocks.
+    `Execute task.script and wait for child task.subtasks unless asked not to`(task)
+    `Verify deliverables and required acceptance`(task)
     task.moveTo(Phase.Done)
+}
+
+/** Explicit worker assignment only. */
+suspend fun consumeExecutableQueue(board: Path, watch: Boolean = false) {
+    val scope = `Resolve the user's execution scope, including whether it covers new arrivals`(board)
+    // Confirm once per run: maximum safe parallelism by default; no default subagent.
+    // Honor limits or no delegation; delegate only to the agent explicitly chosen by the user.
+    val strategy = `Confirm dispatch strategy via ask-user`()
+
+    coroutineScope {
+        while (true) {
+            // Templates, resource-only cards and assigned subtasks are not queue entries.
+            val ready = `Rescan authorized queue entries`(scope).filter { it.isReady() }
+            // Compatibility: disjoint writes, nonconflicting resource locks, one limit for cards and children.
+            // A waiting parent consumes no slot or child resource lock.
+            val batch = `Reserve compatible ready cards against running work and strategy`(ready, strategy)
+            for (task in batch) launch {
+                task.withFlock {
+                    if (!claimExecutableTask(task)) return@withFlock
+                    // Child cards stay within parent authorization and specify deliverable, dependencies, writes and resources.
+                    if (strategy.delegates) `Split as useful and delegate through the parent script`(task, strategy)
+                    runActiveTask(task)
+                }
+            }
+            if (!`This worker has tasks in flight`()) {
+                `Report completed work and blockers`()
+                if (!watch) break
+            }
+            `Subscribe, recheck, then await task progress or a relevant board or lock change`(board)
+        }
+    }
 }
 ```
