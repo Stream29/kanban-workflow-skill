@@ -77,34 +77,42 @@ private fun runActiveTask(task: Task) {
     task.moveTo(Phase.Done)
 }
 
-/** Explicit worker assignment only. */
+/** Explicit worker assignment only. Frontier and running work are views, not new task records. */
 suspend fun consumeExecutableQueue(board: Path, watch: Boolean = false) {
-    val scope = `Resolve the user's execution scope, including whether it covers new arrivals`(board)
-    // Confirm once per run: maximum safe parallelism by default; no default subagent.
-    // Honor limits or no delegation; delegate only to the agent explicitly chosen by the user.
-    val strategy = `Confirm dispatch strategy via ask-user`()
+    // Confirm once via ask-user: scope including arrivals, limits and delegation (no default agent).
+    val policy = `Resolve dispatch policy`(board, watch)
+    while (true) {
+        `Apply user changes to admission, watch and execution independently`(policy)
+        // On entry and after each wake, recover owned or handed-off Active cards under their flocks.
+        // Match agents and terminals to script positions before retrying any uncertain operation.
+        val state = `Reconcile cards, actual results, running operations and available resources`(board)
 
-    coroutineScope {
-        while (true) {
-            // Templates, resource-only cards and assigned subtasks are not queue entries.
-            val ready = `Rescan authorized queue entries`(scope).filter { it.isReady() }
-            // Compatibility: disjoint writes, nonconflicting resource locks, one limit for cards and children.
-            // A waiting parent consumes no slot or child resource lock.
-            val batch = `Reserve compatible ready cards against running work and strategy`(ready, strategy)
-            for (task in batch) launch {
-                task.withFlock {
-                    if (!claimExecutableTask(task)) return@withFlock
-                    // Child cards stay within parent authorization and specify deliverable, dependencies, writes and resources.
-                    if (strategy.delegates) `Split as useful and delegate through the parent script`(task, strategy)
-                    runActiveTask(task)
-                }
-            }
-            if (!`This worker has tasks in flight`()) {
-                `Report completed work and blockers`()
-                if (!watch) break
-            }
-            `Subscribe, recheck, then await task progress or a relevant board or lock change`(board)
+        // F(A): steps enabled by each owned script's /*PC*/, dependencies and verified outputs.
+        // A child result enables parent review, not automatic Done. Block only dependent steps.
+        val frontier = `Find enabled steps of runActiveTask`(state.owned)
+        // Admission proposes claims only; exclude templates, resource-only cards and assigned children.
+        val claims = if (policy.acceptsNewTasks)
+            `Propose authorized queue claims`(state.queue.filter { it.isReady() }, policy)
+        else emptySet()
+
+        // Greedily build a maximal compatible set, respecting priority and avoiding starvation.
+        // Check writes and resources against running AND selected work. Count cards and children
+        // together; a waiting parent keeps its card lock but no execution slot or child resources.
+        val candidates = (frontier + claims) - state.running
+        val batch = `Select compatible work`(candidates, state.running, state.resources, policy)
+        if (batch.isNotEmpty()) {
+            // Claim via claimExecutableTask under the stable flock; retain it through runActiveTask.
+            // Delegate only through the parent script to a user-chosen agent, within scope.
+            // Child cards specify deliverables, dependencies, writes and resources and own their locks.
+            `Start and track without a batch barrier; release step resources on every exit`(batch)
+            // Recheck stale claims; defer contention until the relevant lock or state changes.
+            continue
         }
+        if (state.running.isEmpty()) {
+            `Report changed outcomes and blockers`(state)
+            if (!policy.watch) return
+        }
+        `Subscribe, recheck, then await instructions, progress, board or resource changes`(board, state)
     }
 }
 ```
