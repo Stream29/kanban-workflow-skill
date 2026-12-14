@@ -74,6 +74,7 @@ private fun runActiveTask(task: Task) {
     // Advance /*PC*/; on block or interruption keep Active and release resources. Children hold their own flocks.
     `Execute task.script and wait for child task.subtasks unless asked not to`(task)
     `Verify deliverables and required acceptance`(task)
+    // When commits are authorized, commit completed work incrementally per task/milestone instead of piling up dirty diffs.
     task.moveTo(Phase.Done)
 }
 
@@ -95,9 +96,11 @@ suspend fun consumeExecutableQueue(board: Path, watch: Boolean = false) {
             `Propose authorized queue claims`(state.queue.filter { it.isReady() }, policy)
         else emptySet()
 
-        // Greedily build a maximal compatible set, respecting priority and avoiding starvation.
-        // Check writes and resources against running AND selected work. Count cards and children
-        // together; a waiting parent keeps its card lock but no execution slot or child resources.
+        // Greedily maximize safe parallelism (decompose orthogonal slices when helpful), respecting priority and avoiding starvation.
+        // Check writes and resources against running AND selected work; do not serialize whole cards over light write
+        // overlap or heavy build contention—edit in ephemeral per-task worktrees (skip heavy builds there),
+        // then integrate into the primary checkout for consolidated serial verification.
+        // Count cards and children together; a waiting parent keeps its card lock but no execution slot or child resources.
         val candidates = (frontier + claims) - state.running
         val batch = `Select compatible work`(candidates, state.running, state.resources, policy)
         if (batch.isNotEmpty()) {
